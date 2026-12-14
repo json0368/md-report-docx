@@ -4,9 +4,9 @@
 
 *Convert a Markdown report into a Word document with Chinese academic formatting.*
 
-正文宋体、标题黑体、首行缩进 2 字符、A4 页边距 2.5cm、图表题注居中、代码块装箱加
-语法配色、页脚页码、自动目录域。**不需要任何 Word 模板文件**，文档从零构建，换机器、
-换项目结果一致。
+正文宋体、标题黑体、首行缩进 2 字符、A4 页边距 2.5cm、学术三线表、Word 原生数学公式、
+文献引用上标、图表题注居中、代码块装箱加语法配色、页脚页码、自动目录域。**不需要任何 Word 模板文件**，
+文档从零构建，换机器、换项目结果一致。
 
 ## 特性
 
@@ -81,7 +81,8 @@ width_mode = "rules"
 
 ## Markdown 语法支持
 
-支持标题、段落、加粗、斜体、删除线、行内代码、链接、表格、图片与题注、代码围栏、
+支持标题、段落、加粗、斜体、删除线、行内代码、行内与独立数学公式（`$...$` / `$$...$$`）、
+正文引用上标、链接、学术三线表、图片与题注、代码围栏、
 有序列表、无序列表（三层嵌套）、引用、分隔线、参考文献。
 
 不支持的语法**不会报错**，会按普通正文排版。完整清单、代码围栏的语言标记、
@@ -105,6 +106,7 @@ width_mode = "rules"
 | `scripts/md_to_report_docx.py` | 命令行入口与流程编排 |
 | `scripts/report_style.py` | 配置加载与合并、页面设置、样式定义、表格列宽计算 |
 | `scripts/report_builder.py` | 逐行解析 Markdown，生成 docx 元素 |
+| `scripts/math_omml.py` | 纯 Python LaTeX → Word 原生 OMML 公式转换 |
 | `scripts/code_highlight.py` | 代码块装箱与语法配色 |
 | `scripts/audit_report.py` | 自检 |
 
@@ -130,7 +132,7 @@ width_mode = "rules"
 - 目录和页码是 Word 域，打开文档时按提示更新，或用 `Ctrl+A` 后 `F9` 刷新。
 - 题注必须贴着图或表才识别：图题注写在图片下面，表题注写在表格上面。这样正文里的
   「图 3-1」「表 3-1」才不会被误判。
-- 不支持脚注、数学公式、Setext 标题、自动链接、引用式链接、缩进代码块（不带围栏的
+- 不支持脚注、Setext 标题、自动链接、引用式链接、缩进代码块（不带围栏的
   写法）、原始 HTML、表格合并单元格、嵌套表格。
 
 ## 目录结构
@@ -144,6 +146,8 @@ md-report-docx/
 ├── references/
 │   ├── config.md            全部配置项
 │   └── syntax.md            语法支持清单
+├── assets/
+│   └── scnu_lab_banner.png  可选实验报告封面横幅（默认关闭）
 ├── scripts/
 │   ├── md_to_report_docx.py
 │   ├── report_style.py

@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from docx import Document
+from docx.enum.section import WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
@@ -19,17 +20,38 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.shared import Cm, Pt
 from PIL import Image
 
+import math_omml
 import report_style as rs
 
-# 行内标记，长的放前面，否则 ** 会被 * 先吃掉。
+# 行内标记：
+#   1. 反引号 `...` 放最前，保护内部的下划线、星号、$ 和 [1] 不被误解析；
+#   2. 行内公式 $...$ 要求紧贴内容（首尾不挨空白），避免误伤 $100 和 $200；
+#   3. 超链接 [文字](url) 放在引用 [1] 之前；
+#   4. 长的强调标记（*** / **）放在短标记（*）之前。
 INLINE_PATTERN = re.compile(
-    r'(\*\*\*[^*]+\*\*\*'
+    r'(`[^`]+`'
+    r'|(?<![\\$])\$(?![\s$])(?:\\.|[^$\n\\])+?(?<![\s\\])\$(?![\d$])'
+    r'|\[[^\]]+\]\([^)]+\)'
+    r'|\*\*\*[^*]+\*\*\*'
     r'|\*\*[^*]+\*\*'
     r'|~~[^~]+~~'
-    r'|`[^`]+`'
-    r'|\[[^\]]+\]\([^)]+\)'
+    r'|(?<![\\`])\[[1-9]\d*(?:\s*[,，\-–—]\s*[1-9]\d*)*\](?!\()'
     r'|\*[^*\n]+\*'
     r'|(?<![\w`])_[^_\n]+_(?![\w`]))'
+)
+
+CITATION_PATTERN = re.compile(r'^\[[1-9]\d*(?:\s*[,，\-–—]\s*[1-9]\d*)*\]$')
+INLINE_MATH_PATTERN = re.compile(r'^\$(.+)\$$')
+SINGLE_LINE_MATH_PATTERN = re.compile(
+    r'^\$\$(.+?)\$\$(?:\s*[\(（]([^()（）]+)[\)）])?\s*$'
+)
+CLOSING_MATH_PATTERN = re.compile(
+    r'^\$\$(?:\s*[\(（]([^()（）]+)[\)）])?\s*$'
+)
+NUMERIC_CELL_PATTERN = re.compile(
+    r'^[+\-−±~<>≤≥]?\s*\d[\d,]*(?:\.\d+)?'
+    r'(?:\s*(?:±|\+/-|[–—\-/~×x])\s*\d[\d,]*(?:\.\d+)?)?'
+    r'(?:\s*(?:%|‰|ms|s|min|h|Hz|kHz|MHz|GHz|FPS|KB|MB|GB|TB|pt|cm|mm|px|步|帧|万|亿|次|局|分|个|项))?$'
 )
 
 HEADING_PATTERN = re.compile(r'^(#{2,4}) (.+)$')
@@ -37,6 +59,33 @@ IMAGE_PATTERN = re.compile(r'^!\[([^\]]*)\]\(([^)]+)\)$')
 BULLET_PATTERN = re.compile(r'^(\s*)[-*+] +(.*)$')
 RULE_PATTERN = re.compile(r'^(-{3,}|\*{3,}|_{3,})$')
 SEPARATOR_PATTERN = re.compile(r'^[\s:\-|]+$')
+
+
+def is_numeric_cell(value):
+    """判断表格单元格是不是数值/统计量，用于自动居中。"""
+    text = (value or '').strip()
+    for token in ('**', '`', '~~'):
+        text = text.replace(token, '')
+    text = text.strip()
+    return bool(text and NUMERIC_CELL_PATTERN.fullmatch(text))
+
+
+def expand_citation_numbers(citation_text):
+    """把 [1,8,9] 或 [1-3] 展开成整数集合，用于自检核对。"""
+    inner = citation_text.strip()[1:-1]
+    numbers = set()
+    for part in re.split(r'[,，]', inner):
+        part = part.strip()
+        if not part:
+            continue
+        rng = re.split(r'[\-–—]', part)
+        if len(rng) == 2 and rng[0].strip().isdigit() and rng[1].strip().isdigit():
+            start, end = int(rng[0].strip()), int(rng[1].strip())
+            if start <= end and end - start <= 100:
+                numbers.update(range(start, end + 1))
+        elif part.isdigit():
+            numbers.add(int(part))
+    return numbers
 
 
 def split_row(line):
@@ -68,31 +117,74 @@ class ReportBuilder:
         self.number_pattern = re.compile(config['lists']['number_pattern'])
         self.code_languages = []
         self.warnings = []
+        self.cited_numbers = set()
+        self.reference_numbers = set()
+        self.math_count = 0
+        self.has_cover_section = False
 
         self.document = Document()
         self.section = rs.apply_page(self.document, config)
         rs.define_styles(self.document, config)
         rs.enable_field_updates(self.document)
-        rs.add_page_number_footer(self.section, config)
+        rs.enable_math_settings(self.document, config)
         rs.apply_metadata(self.document, config)
 
     # ------------------------------------------------------------------
     # 行内标记
     # ------------------------------------------------------------------
 
+    def _effective_size(self, paragraph, size):
+        if size:
+            return float(size)
+        if paragraph.style and paragraph.style.font and paragraph.style.font.size:
+            return float(paragraph.style.font.size.pt)
+        return float(self.config['sizes']['body'])
+
     def add_run(self, paragraph, text, bold=False, italic=False, strike=False,
-                mono=False, size=None):
+                mono=False, size=None, superscript=False, shading=''):
         run = paragraph.add_run(text)
         run.bold = bold
         run.italic = italic
         if strike:
             run.font.strike = True
-        rs.set_run_fonts(run._element.get_or_add_rPr(), self.config, bold, mono)
+        if superscript:
+            run.font.superscript = True
+        rpr = run._element.get_or_add_rPr()
+        rs.set_run_fonts(rpr, self.config, bold, mono)
         if size:
             run.font.size = Pt(size)
-        elif mono:
-            run.font.size = Pt(self.config['sizes']['code'])
+        if shading:
+            shd = OxmlElement('w:shd')
+            shd.set(qn('w:val'), 'clear')
+            shd.set(qn('w:color'), 'auto')
+            shd.set(qn('w:fill'), shading)
+            rpr.append(shd)
         return run
+
+    def add_inline_code(self, paragraph, text, bold=False, size=None):
+        """行内代码：按 inline_code 配置渲染（默认与正文对齐、无反引号、无底纹）。"""
+        ic = self.config.get('inline_code', {})
+        mono = ic.get('font', 'latin') == 'mono'
+        ic_size = ic.get('size', 'inherit')
+        resolved_size = size if ic_size in ('inherit', None, '') else float(ic_size)
+        shading = ic.get('shading', '') or ''
+        return self.add_run(
+            paragraph, text, bold=bold, mono=mono, size=resolved_size, shading=shading,
+        )
+
+    def add_inline_math(self, paragraph, expr, size=None):
+        """行内数学公式：$...$ 转成 Word 原生 <m:oMath>。"""
+        if not self.config.get('math', {}).get('enabled', True):
+            self.add_run(paragraph, f'${expr}$', size=size)
+            return
+        pt = self._effective_size(paragraph, size)
+        try:
+            omath = math_omml.latex_to_omath(expr, size_pt=pt, display=False, config=self.config)
+            paragraph._p.append(omath)
+            self.math_count += 1
+        except Exception as error:
+            self.warnings.append(f'行内公式转换失败，已回退原文：{expr!r}（{error}）')
+            self.add_run(paragraph, f'${expr}$', size=size)
 
     def add_hyperlink(self, paragraph, label, target, bold=False, size=None):
         hyperlink = OxmlElement('w:hyperlink')
@@ -113,29 +205,46 @@ class ReportBuilder:
         hyperlink.append(element)
         paragraph._p.append(hyperlink)
 
-    def add_inline(self, paragraph, text, bold=False, size=None):
+    def add_inline(self, paragraph, text, bold=False, size=None, allow_citations=True):
         for part in INLINE_PATTERN.split(text or ''):
             if not part:
                 continue
-            is_bold, is_italic, is_strike, is_mono = bold, False, False, False
+            if part.startswith('`') and part.endswith('`') and len(part) > 2:
+                self.add_inline_code(paragraph, part[1:-1], bold=bold, size=size)
+                continue
+
+            math_match = INLINE_MATH_PATTERN.fullmatch(part)
+            if math_match:
+                self.add_inline_math(paragraph, math_match.group(1), size=size)
+                continue
+
+            link = re.fullmatch(r'\[([^\]]+)\]\(([^)]+)\)', part)
+            if link:
+                self.add_hyperlink(paragraph, link.group(1), link.group(2), bold, size)
+                continue
+
+            if allow_citations and CITATION_PATTERN.fullmatch(part):
+                self.cited_numbers.update(expand_citation_numbers(part))
+                use_sup = self.config.get('references', {}).get('superscript_citations', True)
+                self.add_run(paragraph, part, bold=bold, size=size, superscript=use_sup)
+                continue
+
+            is_bold, is_italic, is_strike = bold, False, False
             if part.startswith('***') and part.endswith('***') and len(part) > 6:
                 part, is_bold, is_italic = part[3:-3], True, True
             elif part.startswith('**') and part.endswith('**') and len(part) > 4:
                 part, is_bold = part[2:-2], True
             elif part.startswith('~~') and part.endswith('~~') and len(part) > 4:
                 part, is_strike = part[2:-2], True
-            elif part.startswith('`') and part.endswith('`') and len(part) > 2:
-                part, is_mono = part[1:-1], True
             elif part.startswith('*') and part.endswith('*') and len(part) > 2:
                 part, is_italic = part[1:-1], True
             elif part.startswith('_') and part.endswith('_') and len(part) > 2:
                 part, is_italic = part[1:-1], True
 
-            link = re.fullmatch(r'\[([^\]]+)\]\(([^)]+)\)', part)
-            if link:
-                self.add_hyperlink(paragraph, link.group(1), link.group(2), is_bold, size)
-                continue
-            self.add_run(paragraph, part, is_bold, is_italic, is_strike, is_mono, size)
+            # 还原转义美元符号 \$ -> $
+            if '\\$' in part:
+                part = part.replace('\\$', '$')
+            self.add_run(paragraph, part, is_bold, is_italic, is_strike, False, size)
 
     # ------------------------------------------------------------------
     # 段落级结构
@@ -181,29 +290,128 @@ class ReportBuilder:
             return 'table'
         return None
 
-    def add_cover(self, lines, index):
-        text = lines[index][2:].strip()
+    def _render_default_cover(self, title_text, subtitle_text):
         marker = self.config['cover']['break_before']
+        text = title_text
         if marker and marker in text:
             text = text.replace(marker, '\n' + marker, 1)
         paragraph = self.document.add_paragraph(style='Title')
+        if self.config['cover'].get('toc_page_break', True):
+            paragraph.paragraph_format.space_before = Pt(120)
         self.add_inline(paragraph, text, True)
+        if subtitle_text:
+            subtitle = self.document.add_paragraph(style='Subtitle')
+            subtitle.paragraph_format.space_before = Pt(12)
+            self.add_inline(subtitle, subtitle_text)
+
+    def _render_scnu_lab_cover(self, title_text, subtitle_text):
+        """复刻华南师范大学《本科学生实验（实践）报告》封面。"""
+        fields = self.config['cover'].get('fields', {}) or {}
+        banner_path = Path(__file__).resolve().parent.parent / 'assets' / 'scnu_lab_banner.png'
+
+        if banner_path.is_file():
+            p_img = rs.blank_paragraph(self.document, self.config, space_before=6, space_after=44)
+            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_img.paragraph_format.line_spacing = 1.0
+            banner_w = min(14.2, rs.content_width_cm(self.config))
+            p_img.add_run().add_picture(str(banner_path), width=Cm(banner_w))
+        else:
+            self.warnings.append(f'找不到封面横幅图片：{banner_path}')
+            p_fallback = rs.blank_paragraph(self.document, self.config, space_before=24, space_after=36)
+            p_fallback.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            self.add_run(p_fallback, '华南师范大学\n本科学生实验（实践）报告', bold=True, size=22.0)
+
+        department = fields.get('department', '')
+        p_dept = rs.blank_paragraph(self.document, self.config, space_before=0, space_after=48)
+        p_dept.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_dept.paragraph_format.line_spacing = 1.3
+        self.add_run(p_dept, f'院\u3000\u3000系：{department}', bold=False, size=18.0)
+
+        course = fields.get('course', '') or subtitle_text
+        project = fields.get('project', '') or title_text
+        rows = [
+            ('实验课程：', course),
+            ('实验项目：', project),
+            ('指导老师：', fields.get('instructor', '')),
+            ('开课时间：', fields.get('term', '')),
+            ('专\u3000\u3000业：', fields.get('major', '')),
+            ('班\u3000\u3000级：', fields.get('class_name', '')),
+            ('学生姓名：', fields.get('student', '')),
+            ('学\u3000\u3000号：', fields.get('student_id', '')),
+        ]
+        for label, value in rows:
+            p = rs.blank_paragraph(self.document, self.config, space_before=6, space_after=6, line_spacing=1.35)
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            # 左缩进 6.0cm + 悬挂缩进 -2.5cm：标签起始在 3.5cm，超长项目名折行后对齐冒号后
+            p.paragraph_format.left_indent = Cm(6.0)
+            p.paragraph_format.first_line_indent = Cm(-2.5)
+            self.add_run(p, label, bold=False, size=14.0)
+            if value:
+                self.add_run(p, value, bold=False, size=14.0)
+
+    def _start_body_section(self):
+        """分节进入正文：正文从第 1 页开始编页码，与封面/目录页脚完全解耦。"""
+        body_section = self.document.add_section(WD_SECTION.NEW_PAGE)
+        rs.apply_section_page(body_section, self.config)
+        body_section.different_first_page_header_footer = False
+        body_section.header.is_linked_to_previous = False
+        body_section.first_page_header.is_linked_to_previous = False
+        body_section.footer.is_linked_to_previous = False
+        body_section.first_page_footer.is_linked_to_previous = False
+        rs.add_page_number_footer(body_section, self.config, start=1)
+        self.section = body_section
+        self.has_cover_section = True
+
+    def add_cover(self, lines, index):
+        cover_cfg = self.config['cover']
+        title_text = lines[index][2:].strip()
         index += 1
 
-        if self.config['cover']['subtitle_from_next_line']:
-            while index < len(lines) and not lines[index].strip():
-                index += 1
-            if index < len(lines):
-                subtitle = self.document.add_paragraph(style='Subtitle')
-                self.add_inline(subtitle, lines[index].strip())
-                index += 1
+        subtitle_text = ''
+        if cover_cfg['subtitle_from_next_line']:
+            probe = index
+            while probe < len(lines) and not lines[probe].strip():
+                probe += 1
+            if probe < len(lines):
+                candidate = lines[probe].strip()
+                # 不误把二级标题、列表、表格、代码块或公式当副标题
+                if not candidate.startswith(('#', '|', '```', '$$', '>', '-', '*', '+')):
+                    subtitle_text = candidate
+                    index = probe + 1
 
-        toc_title = self.config['cover']['toc_title']
+        template = (cover_cfg.get('template') or '').strip().lower()
+        footer_font = None
+        footer_bold = True
+        if template == 'scnu_lab':
+            self._render_scnu_lab_cover(title_text, subtitle_text)
+            footer_text = cover_cfg.get('footer_text', '') or '华南师范大学教务处'
+            # 原模板页脚为华文新魏、三号（16pt）加粗
+            footer_font = '华文新魏'
+            footer_bold = True
+        else:
+            if template and template != 'default':
+                self.warnings.append(f'不认识的封面模板 {template!r}，已退回默认封面。')
+            self._render_default_cover(title_text, subtitle_text)
+            footer_text = cover_cfg.get('footer_text', '') or ''
+
+        # 封面与目录所在节：首页仅放封面页脚（可为空），目录页页脚留空，均不显示页码。
+        rs.set_cover_footer(
+            self.document.sections[-1], self.config, footer_text,
+            size_pt=16.0, bold=footer_bold, font_name=footer_font,
+        )
+
+        toc_title = cover_cfg['toc_title']
         if toc_title:
             heading = rs.blank_paragraph(self.document, self.config, space_after=8)
             heading.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            if cover_cfg.get('toc_page_break', True):
+                heading.paragraph_format.page_break_before = True
             self.add_inline(heading, toc_title, True, self.config['sizes']['h1'])
             self.add_toc_field()
+
+        # 封面/目录结束后立即分节，让正文独立成节并从第 1 页开始编页码。
+        if self.config['headings'].get('page_break_level1', True):
+            self._start_body_section()
         return index
 
     def add_toc_field(self):
@@ -227,8 +435,10 @@ class ReportBuilder:
         paragraph = self.document.add_paragraph(style=f'Heading {level}')
         headings = self.config['headings']
         break_here = False
-        if first_body and headings['page_break_level1']:
-            break_here = True
+        if first_body and headings['page_break_level1'] and not self.has_cover_section:
+            # 只有前面存在非封面前置内容且未分节时才手动分页，避免空白页。
+            if any(p.text.strip() for p in self.document.paragraphs[:-1]):
+                break_here = True
         elif level == 1 and any(text.startswith(prefix) for prefix in headings['page_break_prefixes']):
             break_here = True
         if break_here:
@@ -264,13 +474,87 @@ class ReportBuilder:
         gap.add_run().font.size = Pt(4)
         return index
 
-    def add_table(self, rows):
-        config = self.config
-        tables = config['tables']
-        widths = rs.table_widths(rows, config)
-        columns = len(rows[0])
+    def add_math_block(self, lines, index):
+        """解析 $$...$$ 独立公式块（支持单行/多行、\\tag{1} 或行尾 (1) 编号）。"""
+        stripped = lines[index].strip()
+        trailing_tag = None
+        single = SINGLE_LINE_MATH_PATTERN.match(stripped)
+        if single:
+            raw_expr = single.group(1).strip()
+            if single.group(2):
+                trailing_tag = f'({single.group(2).strip()})'
+            index += 1
+        else:
+            body_lines = []
+            first_rest = stripped[2:].strip()
+            if first_rest:
+                body_lines.append(first_rest)
+            index += 1
+            while index < len(lines):
+                cur = lines[index].strip()
+                closing = CLOSING_MATH_PATTERN.match(cur)
+                if closing:
+                    if closing.group(1):
+                        trailing_tag = f'({closing.group(1).strip()})'
+                    index += 1
+                    break
+                if cur.endswith('$$'):
+                    left = cur[:-2].strip()
+                    if left:
+                        body_lines.append(left)
+                    index += 1
+                    break
+                body_lines.append(lines[index])
+                index += 1
+            raw_expr = '\n'.join(body_lines).strip()
 
-        table = self.document.add_table(rows=0, cols=columns)
+        expr, tag_label = math_omml.extract_tag(raw_expr)
+        if not tag_label and trailing_tag:
+            tag_label = trailing_tag
+
+        math_cfg = self.config.get('math', {})
+        space_before = math_cfg.get('space_before', 4.0)
+        space_after = math_cfg.get('space_after', 4.0)
+        body_size = self.config['sizes']['body']
+
+        if not math_cfg.get('enabled', True):
+            p = rs.blank_paragraph(
+                self.document, self.config,
+                space_before=space_before, space_after=space_after, line_spacing=1.25,
+            )
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            self.add_run(p, f'$${raw_expr}$$', size=body_size)
+            return index
+
+        try:
+            omath_para = math_omml.latex_to_omath_para(expr, size_pt=body_size, config=self.config)
+            self.math_count += 1
+        except Exception as error:
+            self.warnings.append(f'独立公式转换失败，已回退原文：{expr!r}（{error}）')
+            p = rs.blank_paragraph(
+                self.document, self.config,
+                space_before=space_before, space_after=space_after, line_spacing=1.25,
+            )
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            self.add_run(p, f'$${raw_expr}$$', size=body_size)
+            return index
+
+        if not tag_label:
+            p = rs.blank_paragraph(
+                self.document, self.config,
+                space_before=space_before, space_after=space_after, line_spacing=1.25,
+            )
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p._p.append(omath_para)
+            return index
+
+        # 带编号的独立公式：三列无框布局表（左空占位、中公式居中、右编号右对齐）
+        total_w = rs.content_width_cm(self.config)
+        num_w = min(float(math_cfg.get('number_width_cm', 1.6)), total_w * 0.2)
+        mid_w = round(total_w - 2 * num_w, 4)
+        widths = [num_w, mid_w, num_w]
+
+        table = self.document.add_table(rows=1, cols=3)
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
         table.autofit = False
         props = table._tbl.tblPr
@@ -278,14 +562,84 @@ class ReportBuilder:
         borders = OxmlElement('w:tblBorders')
         for name in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
             border = OxmlElement('w:' + name)
-            border.set(qn('w:val'), 'single')
-            border.set(qn('w:sz'), '5')
-            border.set(qn('w:color'), tables['border_color'])
+            border.set(qn('w:val'), 'none')
             borders.append(border)
         props.append(borders)
 
         margins = OxmlElement('w:tblCellMar')
-        for side, value in (('top', 65), ('bottom', 65), ('left', 85), ('right', 85)):
+        for side, value in (
+            ('top', int(round(space_before * 20))),
+            ('bottom', int(round(space_after * 20))),
+            ('left', 0),
+            ('right', 0),
+        ):
+            item = OxmlElement('w:' + side)
+            item.set(qn('w:w'), str(value))
+            item.set(qn('w:type'), 'dxa')
+            margins.append(item)
+        props.append(margins)
+
+        row = table.rows[0]
+        row._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
+        for column, width in zip(table.columns, widths):
+            column.width = Cm(width)
+        for cell, width in zip(row.cells, widths):
+            cell.width = Cm(width)
+            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            p = cell.paragraphs[0]
+            p.paragraph_format.first_line_indent = Pt(0)
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(0)
+            p.paragraph_format.line_spacing = 1.2
+
+        mid_p = row.cells[1].paragraphs[0]
+        mid_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        mid_p._p.append(omath_para)
+
+        num_p = row.cells[2].paragraphs[0]
+        num_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        self.add_run(num_p, tag_label, size=body_size)
+        return index
+
+    def add_table(self, rows):
+        config = self.config
+        tables = config['tables']
+        widths = rs.table_widths(rows, config)
+        columns = len(rows[0])
+        style_mode = tables.get('style', 'three_line')
+        header_fill = tables.get('header_fill', 'F2F2F2') or ''
+
+        table = self.document.add_table(rows=0, cols=columns)
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        table.autofit = False
+        props = table._tbl.tblPr
+
+        borders = OxmlElement('w:tblBorders')
+        if style_mode == 'three_line':
+            line_color = tables.get('border_color', '000000')
+            for name in ('top', 'bottom'):
+                border = OxmlElement('w:' + name)
+                border.set(qn('w:val'), 'single')
+                border.set(qn('w:sz'), '12')
+                border.set(qn('w:space'), '0')
+                border.set(qn('w:color'), line_color)
+                borders.append(border)
+            for name in ('left', 'right', 'insideH', 'insideV'):
+                border = OxmlElement('w:' + name)
+                border.set(qn('w:val'), 'none')
+                borders.append(border)
+        else:
+            line_color = tables.get('grid_border_color', tables.get('border_color', 'D9D9D9'))
+            for name in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+                border = OxmlElement('w:' + name)
+                border.set(qn('w:val'), 'single')
+                border.set(qn('w:sz'), '5')
+                border.set(qn('w:color'), line_color)
+                borders.append(border)
+        props.append(borders)
+
+        margins = OxmlElement('w:tblCellMar')
+        for side, value in (('top', 60), ('bottom', 60), ('left', 80), ('right', 80)):
             item = OxmlElement('w:' + side)
             item.set(qn('w:w'), str(value))
             item.set(qn('w:type'), 'dxa')
@@ -296,6 +650,10 @@ class ReportBuilder:
             column.width = Cm(width)
 
         center_values = set(tables['center_values'])
+        data_row_count = max(len(rows) - 1, 0)
+        keep_whole = data_row_count <= int(tables.get('keep_together_max_rows', 10))
+        three_line_color = tables.get('border_color', '000000')
+
         for row_index, values in enumerate(rows):
             row = table.add_row()
             row_props = row._tr.get_or_add_trPr()
@@ -306,21 +664,35 @@ class ReportBuilder:
                 cell = row.cells[index]
                 cell.width = Cm(widths[index])
                 cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                tc_pr = cell._tc.get_or_add_tcPr()
                 if row_index == 0:
-                    shading = OxmlElement('w:shd')
-                    shading.set(qn('w:fill'), tables['header_fill'])
-                    cell._tc.get_or_add_tcPr().append(shading)
+                    if header_fill:
+                        shading = OxmlElement('w:shd')
+                        shading.set(qn('w:fill'), header_fill)
+                        tc_pr.append(shading)
+                    if style_mode == 'three_line':
+                        tc_borders = OxmlElement('w:tcBorders')
+                        bottom = OxmlElement('w:bottom')
+                        bottom.set(qn('w:val'), 'single')
+                        bottom.set(qn('w:sz'), '6')
+                        bottom.set(qn('w:space'), '0')
+                        bottom.set(qn('w:color'), three_line_color)
+                        tc_borders.append(bottom)
+                        tc_pr.append(tc_borders)
                 paragraph = cell.paragraphs[0]
                 paragraph.style = 'Report Table'
-                paragraph.paragraph_format.keep_with_next = row_index < 2
+                if keep_whole:
+                    paragraph.paragraph_format.keep_with_next = row_index < len(rows) - 1
+                else:
+                    paragraph.paragraph_format.keep_with_next = row_index < 2
                 paragraph.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 if (row_index == 0 or value in center_values
-                        or re.fullmatch(r'[\d,.]+', value)):
+                        or is_numeric_cell(value)):
                     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 self.add_inline(paragraph, value, row_index == 0, config['sizes']['table'])
 
         gap = rs.blank_paragraph(self.document, self.config, line_spacing=Pt(4))
-        gap.paragraph_format.space_after = Pt(0)
+        gap.paragraph_format.space_after = Pt(2)
         gap.add_run().font.size = Pt(4)
 
     def resolve_image(self, raw):
@@ -349,21 +721,20 @@ class ReportBuilder:
         paragraph.paragraph_format.line_spacing = 1
         paragraph.add_run().add_picture(str(path), width=Cm(width))
 
-    def add_caption(self, text, keep_with_next=False):
+    def add_caption(self, text, keep_with_next=False, bold=False):
         # 表题注写在表格上面，要跟着下面的表格走，否则容易被留在上一页页脚处。
         paragraph = self.document.add_paragraph(style='Caption')
         paragraph.paragraph_format.keep_with_next = bool(keep_with_next)
-        self.add_inline(paragraph, text)
+        self.add_inline(paragraph, text, bold=bold, size=self.config['sizes']['caption'])
 
     def add_reference(self, text):
-        paragraph = self.document.add_paragraph()
-        fmt = paragraph.paragraph_format
-        fmt.first_line_indent = Pt(0)
-        indent = self.config['references']['hanging_indent_cm']
-        fmt.left_indent = Cm(indent)
-        fmt.first_line_indent = Cm(-indent)
-        fmt.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-        self.add_inline(paragraph, text)
+        paragraph = self.document.add_paragraph(style='Report Reference')
+        ref_match = re.match(r'^\[(\d+)\]', text)
+        if ref_match:
+            self.reference_numbers.add(int(ref_match.group(1)))
+        self.add_inline(
+            paragraph, text, size=self.config['sizes']['reference'], allow_citations=False,
+        )
 
     def add_numbered(self, text):
         paragraph = self.document.add_paragraph()
@@ -441,6 +812,10 @@ class ReportBuilder:
                 self.flush(buffer)
                 index = self.add_code_block(lines, index)
                 continue
+            if stripped.startswith('$$'):
+                self.flush(buffer)
+                index = self.add_math_block(lines, index)
+                continue
             if stripped.startswith('# '):
                 self.flush(buffer)
                 index = self.add_cover(lines, index)
@@ -497,12 +872,18 @@ class ReportBuilder:
             kind = self.caption_kind(lines, index)
             if kind:
                 self.flush(buffer)
-                self.add_caption(stripped, keep_with_next=(kind == 'table'))
+                table_bold = (
+                    kind == 'table'
+                    and self.config['captions'].get('table_bold', True)
+                )
+                self.add_caption(stripped, keep_with_next=(kind == 'table'), bold=table_bold)
                 index += 1
                 continue
             buffer.append(stripped)
             index += 1
         self.flush(buffer)
+        if not self.has_cover_section:
+            rs.add_page_number_footer(self.document.sections[0], self.config, start=1)
         return self.document
 
     def add_table_block(self, lines, index):

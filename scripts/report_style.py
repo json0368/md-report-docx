@@ -42,35 +42,65 @@ DEFAULTS = {
         'h3': 12.0,
         'caption': 10.5,
         'code': 10.5,
-        'table': 12.0,
+        'table': 10.5,
+        'reference': 10.5,
         'toc': 12.0,
         'footer': 10.5,
     },
     'body': {
         'first_line_indent_pt': 24.0,
         'line_spacing': 1.5,
+        # multiple 为倍数行距，不会裁切行内公式和上标；exact 为固定值行距。
+        'line_spacing_rule': 'multiple',
+        'space_after': 3.5,
         'align': 'justify',
     },
     'headings': {
         'line_spacing': 1.35,
-        'space_before': [14.0, 10.0, 10.0],
-        'space_after': 6.0,
+        'space_before': [14.0, 10.0, 6.0],
+        'space_after': [6.0, 4.0, 2.0],
         # 正文第一个标题另起一页，让封面和目录单独占一页。
         'page_break_level1': True,
         # 一级标题以这些词开头时也另起一页。
         'page_break_prefixes': ['附录 '],
     },
+    'inline_code': {
+        # 行内 `...` 与代码块拆开：默认与正文一致（无底纹、沿用正文字体和字号）。
+        # font 可选 latin / mono；size 可选 inherit 或具体磅值；shading 留空则无底纹。
+        'font': 'latin',
+        'size': 'inherit',
+        'shading': '',
+    },
     'cover': {
+        # 封面模板：留空（或 "default"）用简洁默认封面；"scnu_lab" 为华南师范大学本科学生实验（实践）报告封面。
+        'template': '',
         # 标题里出现这个词时前面换行；留空字符串表示不换行。
         'break_before': '课程设计报告',
         'toc_title': '目录',
+        # True 表示目录独立成页（封面单独一页，目录单独一页，正文另起分节从第 1 页开始编页码）。
+        'toc_page_break': True,
         # True 表示把 # 标题之后的第一个非空行当副标题。
         'subtitle_from_next_line': True,
+        # 封面页底部页脚文字（仅封面首页显示，目录页与正文页不显示；scnu_lab 模板默认 "华南师范大学教务处"）。
+        'footer_text': '',
+        # 启用封面模板（如 scnu_lab）时的信息字段；留空则保留空白便于手填。
+        'fields': {
+            'department': '',
+            'course': '',
+            'project': '',
+            'instructor': '',
+            'term': '',
+            'major': '',
+            'class_name': '',
+            'student': '',
+            'student_id': '',
+        },
     },
     'captions': {
         # 图片题注写在图片下面，表格题注写在表格上面，所以两者分开配置。
-        'figure_patterns': ['^图 \\d+-\\d+ '],
-        'table_patterns': ['^表 \\d+-\\d+ '],
+        # 默认同时支持单级（图 1 / 表 1）和多级（图 3-1 / 图 3.1）编号。
+        'figure_patterns': [r'^图\s*\d+(?:[.\-]\d+)?\s+'],
+        'table_patterns': [r'^表\s*\d+(?:[.\-]\d+)?\s+'],
         # 兼容旧配置：写在这里的规则图和表通用，会同时并进上面两个列表。
         # 旧的默认值把「图」「表」两条都放在 patterns 里，照旧可用。
         'patterns': [],
@@ -78,10 +108,24 @@ DEFAULTS = {
         'require_preceding_image': True,
         # True 表示表题注后面必须紧跟表格，避免正文里的「表 3-1」被误判。
         'require_following_table': True,
+        # 表题注是否加粗（图题注保持常规体）。
+        'table_bold': True,
     },
     'references': {
-        'pattern': '^\\[\\d+\\] ',
-        'hanging_indent_cm': 0.65,
+        'pattern': r'^\[\d+\]\s+',
+        'hanging_indent_cm': 0.75,
+        'line_spacing': 1.35,
+        'space_after': 3.0,
+        # True 表示把正文里的 [1]、[1,8,9]、[1-3] 自动设为上标。
+        'superscript_citations': True,
+    },
+    'math': {
+        'enabled': True,
+        'font': 'Cambria Math',
+        'space_before': 4.0,
+        'space_after': 4.0,
+        # 带编号独立公式右侧编号列宽（厘米）。
+        'number_width_cm': 1.6,
     },
     'images': {
         # 0 表示用正文宽度（页宽减两倍边距）。
@@ -97,16 +141,23 @@ DEFAULTS = {
         'quote_indent_cm': 0.74,
     },
     'tables': {
+        # three_line 学术三线表（顶底 1.5pt、表头下 0.75pt，无竖线）；grid 全框网格。
+        'style': 'three_line',
         # auto 按内容自动分配；equal 均分；rules 用下面的表头规则。
         'width_mode': 'auto',
         'minimum_column_cm': 1.4,
         # 单个单元格再长也不会把该列撑过这个权重（按半角字符数计）。
         'maximum_weight': 40.0,
+        # 表头浅灰底纹；设为空字符串 "" 可关闭。
         'header_fill': 'F2F2F2',
-        'border_color': 'D9D9D9',
+        # 三线表边框颜色（纯黑）；grid 模式边框颜色由 grid_border_color 控制。
+        'border_color': '000000',
+        'grid_border_color': 'D9D9D9',
+        # 数据行数不超过此值时，整张表尽量保持在同一页，避免被拦腰截断。
+        'keep_together_max_rows': 10,
         # rules 模式：键是表头用逗号连接，值是各列宽度（厘米）。
         'rules': {},
-        'center_values': ['是', '否', '1:1', '1:N', 'M:N', 'ref', 'index'],
+        'center_values': ['是', '否', '1:1', '1:N', 'M:N', 'ref', 'index', '—', '-', 'N/A'],
     },
     'code': {
         'frame': True,
@@ -235,8 +286,8 @@ CJK_WEIGHT = 2.0
 def measure(value):
     """把一个单元格的内容折算成半角字符宽度，一个汉字算 2。"""
     text = value or ''
-    # Markdown 标记不占版面，先去掉再量。
-    for token in ('**', '`', '~~'):
+    # Markdown 和简单公式标记不占版面，先去掉再量。
+    for token in ('**', '`', '~~', '$'):
         text = text.replace(token, '')
     return sum(CJK_WEIGHT if _is_wide(character) else ASCII_WEIGHT for character in text)
 
@@ -374,9 +425,8 @@ def strip_theme(document, config):
         style.font.color.rgb = RGBColor(0, 0, 0)
 
 
-def apply_page(document, config):
+def apply_section_page(section, config):
     page = config['page']
-    section = document.sections[0]
     section.page_width = Cm(page['width_cm'])
     section.page_height = Cm(page['height_cm'])
     for side in ('top', 'bottom', 'left', 'right'):
@@ -386,7 +436,12 @@ def apply_page(document, config):
     return section
 
 
-def _define_style(document, config, name, size, bold=False, line=1.5, before=0, after=0):
+def apply_page(document, config):
+    return apply_section_page(document.sections[0], config)
+
+
+def _define_style(document, config, name, size, bold=False, line=1.5, before=0, after=0,
+                  exact_line=False):
     if name not in document.styles:
         document.styles.add_style(name, 1)
     style = document.styles[name]
@@ -397,11 +452,18 @@ def _define_style(document, config, name, size, bold=False, line=1.5, before=0, 
     style.font.color.rgb = RGBColor(0, 0, 0)
     set_run_fonts(style.element.get_or_add_rPr(), config, bold)
     fmt = style.paragraph_format
-    fmt.line_spacing = Pt(size * line)
+    fmt.line_spacing = Pt(size * line) if exact_line else line
     fmt.space_before = Pt(before)
     fmt.space_after = Pt(after)
     fmt.widow_control = True
     return style
+
+
+def _level_value(value, index):
+    """支持配置项写成列表（按标题级别取值）或单个数字（兼容旧配置）。"""
+    if isinstance(value, (list, tuple)):
+        return float(value[min(index, len(value) - 1)])
+    return float(value)
 
 
 def define_styles(document, config):
@@ -409,16 +471,29 @@ def define_styles(document, config):
     sizes = config['sizes']
     body = config['body']
     headings = config['headings']
+    references = config['references']
+    exact_body = body.get('line_spacing_rule', 'multiple') == 'exact'
 
     strip_theme(document, config)
 
-    normal = _define_style(document, config, 'Normal', sizes['body'], line=body['line_spacing'])
+    normal = _define_style(
+        document, config, 'Normal', sizes['body'],
+        line=body['line_spacing'],
+        after=body.get('space_after', 0),
+        exact_line=exact_body,
+    )
     normal.paragraph_format.first_line_indent = Pt(body['first_line_indent_pt'])
     normal.paragraph_format.alignment = ALIGNMENTS.get(body['align'], WD_ALIGN_PARAGRAPH.JUSTIFY)
 
     title = _define_style(document, config, 'Title', sizes['title'], True, 1.3, 0, 10)
     title.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title.paragraph_format.first_line_indent = Pt(0)
+    # 去掉 python-docx 内置 Title 样式自带的蓝色主题底边框（accent1 泄漏）。
+    title_ppr = title.element.find(qn('w:pPr'))
+    if title_ppr is not None:
+        title_bdr = title_ppr.find(qn('w:pBdr'))
+        if title_bdr is not None:
+            title_ppr.remove(title_bdr)
 
     subtitle = _define_style(document, config, 'Subtitle', sizes['subtitle'], False, 1.3, 0, 16)
     subtitle.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -428,8 +503,8 @@ def define_styles(document, config):
         style = _define_style(
             document, config, f'Heading {level}', sizes[f'h{level}'], True,
             headings['line_spacing'],
-            headings['space_before'][level - 1],
-            headings['space_after'],
+            _level_value(headings['space_before'], level - 1),
+            _level_value(headings['space_after'], level - 1),
         )
         fmt = style.paragraph_format
         fmt.first_line_indent = Pt(0)
@@ -443,14 +518,25 @@ def define_styles(document, config):
             if numbering is not None:
                 ppr.remove(numbering)
 
-    caption = _define_style(document, config, 'Caption', sizes['caption'], False, 1.2, 4, 9)
+    caption = _define_style(document, config, 'Caption', sizes['caption'], False, 1.25, 4, 8)
     caption.paragraph_format.first_line_indent = Pt(0)
     caption.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    table_style = _define_style(document, config, 'Report Table', sizes['table'], False, 1.1)
+    table_style = _define_style(document, config, 'Report Table', sizes['table'], False, 1.15)
     table_style.paragraph_format.first_line_indent = Pt(0)
 
-    code_style = _define_style(document, config, 'Report Code', sizes['code'], False, 1.1)
+    ref_style = _define_style(
+        document, config, 'Report Reference', sizes['reference'], False,
+        references['line_spacing'], 0, references['space_after'],
+    )
+    ref_indent = references['hanging_indent_cm']
+    ref_style.paragraph_format.left_indent = Cm(ref_indent)
+    ref_style.paragraph_format.first_line_indent = Cm(-ref_indent)
+    ref_style.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+    code_style = _define_style(
+        document, config, 'Report Code', sizes['code'], False, 1.1, exact_line=True,
+    )
     # 悬挂缩进：首行顶格，折行部分缩进，避免折下来的内容与上一行分不清。
     wrap_indent = config['code']['wrap_indent_cm']
     code_style.paragraph_format.left_indent = Cm(wrap_indent)
@@ -461,12 +547,44 @@ def define_styles(document, config):
                   mono=config['code']['font'] == 'mono')
 
     for name in ('TOC 1', 'TOC 2'):
-        style = _define_style(document, config, name, sizes['toc'], False, 1.1, 0, 1)
+        style = _define_style(document, config, name, sizes['toc'], False, 1.15, 0, 1)
         style.paragraph_format.first_line_indent = Pt(0)
         style.paragraph_format.left_indent = Cm(0 if name == 'TOC 1' else 0.65)
 
     return {'normal': 'Normal', 'title': 'Title', 'subtitle': 'Subtitle',
-            'caption': 'Caption', 'table': 'Report Table', 'code': 'Report Code'}
+            'caption': 'Caption', 'table': 'Report Table', 'code': 'Report Code',
+            'reference': 'Report Reference'}
+
+
+def enable_math_settings(document, config):
+    """在文档设置里写入数学字体，让 Word 公式引擎统一使用 Cambria Math。"""
+    math_cfg = config.get('math', {})
+    if not math_cfg.get('enabled', True):
+        return
+    m_ns = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
+    settings = document.settings.element
+    if settings.find(f'{{{m_ns}}}mathPr') is not None:
+        return
+    from lxml import etree
+    math_pr = etree.Element(f'{{{m_ns}}}mathPr')
+    font_node = etree.SubElement(math_pr, f'{{{m_ns}}}mathFont')
+    font_node.set(f'{{{m_ns}}}val', math_cfg.get('font', 'Cambria Math'))
+    for tag, val in (
+        ('brkBin', 'before'),
+        ('brkBinSub', '--'),
+        ('smallFrac', '0'),
+        ('dispDef', None),
+        ('lMargin', '0'),
+        ('rMargin', '0'),
+        ('defJc', 'centerGroup'),
+        ('wrapIndent', '1440'),
+        ('intLim', 'subSup'),
+        ('naryLim', 'undOvr'),
+    ):
+        node = etree.SubElement(math_pr, f'{{{m_ns}}}{tag}')
+        if val is not None:
+            node.set(f'{{{m_ns}}}val', val)
+    settings.append(math_pr)
 
 
 def enable_field_updates(document):
@@ -478,8 +596,53 @@ def enable_field_updates(document):
         settings.append(node)
 
 
-def add_page_number_footer(section, config):
+def set_section_page_number_start(section, start=1):
+    """设置本节页码起始值（如让正文节从 1 开始编号）。"""
+    sect_pr = section._sectPr
+    existing = sect_pr.find(qn('w:pgNumType'))
+    if existing is not None:
+        sect_pr.remove(existing)
+    node = OxmlElement('w:pgNumType')
+    node.set(qn('w:start'), str(int(start)))
+    pg_mar = sect_pr.find(qn('w:pgMar'))
+    if pg_mar is not None:
+        pg_mar.addnext(node)
+    else:
+        sect_pr.append(node)
+
+
+def set_cover_footer(section, config, text, size_pt=16.0, bold=True, font_name=None):
+    """只在封面首页显示页脚文字（无页码），同节后续的目录页页脚留空。"""
+    section.different_first_page_header_footer = True
+    # 清空本节非首页页脚（即目录页页脚）
+    section.footer.is_linked_to_previous = False
+    for p in list(section.footer.paragraphs):
+        p.text = ''
+    section.first_page_footer.is_linked_to_previous = False
+    first_p = section.first_page_footer.paragraphs[0]
+    first_p.text = ''
+    if not text:
+        return
+    first_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    first_p.paragraph_format.first_line_indent = Pt(0)
+    first_p.paragraph_format.space_before = Pt(0)
+    first_p.paragraph_format.space_after = Pt(0)
+    run = first_p.add_run(text)
+    run.bold = bold
+    rpr = run._element.get_or_add_rPr()
+    set_run_fonts(rpr, config, bold=bold)
+    if font_name:
+        rfonts = rpr.find(qn('w:rFonts'))
+        if rfonts is not None:
+            for attr in ('ascii', 'hAnsi', 'cs', 'eastAsia'):
+                rfonts.set(qn('w:' + attr), font_name)
+    run.font.size = Pt(size_pt)
+
+
+def add_page_number_footer(section, config, start=1):
+    section.footer.is_linked_to_previous = False
     footer = section.footer.paragraphs[0]
+    footer.text = ''
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     footer.paragraph_format.first_line_indent = Pt(0)
     run = footer.add_run()
@@ -493,6 +656,8 @@ def add_page_number_footer(section, config):
     end = OxmlElement('w:fldChar')
     end.set(qn('w:fldCharType'), 'end')
     run._r.extend([begin, instruction, end])
+    if start is not None:
+        set_section_page_number_start(section, start)
 
 
 def apply_metadata(document, config):

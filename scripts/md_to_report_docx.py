@@ -74,7 +74,12 @@ def main(argv=None):
     report(f'输出  {target}', args.quiet)
 
     document, builder = report_builder.build_document(source, config)
-    report(f'转换  表格 {len(document.tables)} 张，图片 {len(document.inline_shapes)} 张', args.quiet)
+    eq_tables = audit_report.math_tables(document)
+    data_table_count = len(document.tables) - len(eq_tables)
+    report(
+        f'转换  表格 {data_table_count} 张，图片 {len(document.inline_shapes)} 张，公式 {builder.math_count} 个',
+        args.quiet,
+    )
 
     before_text = audit_report.body_text(document)
     result = code_highlight.frame_code_blocks(document, source, config)
@@ -92,10 +97,11 @@ def main(argv=None):
     report(f'完成  {target.stat().st_size / 1024:.0f} KB', args.quiet)
 
     if args.check:
-        audit = audit_report.audit(document, before_text, source, config, args.pdf)
+        audit = audit_report.audit(document, before_text, source, config, args.pdf, builder=builder)
         summary = {
             '表格': audit['structure']['dataTables'],
             '代码块': audit['structure']['codeTables'],
+            '公式': audit['structure']['mathBlocks'],
             '图片': audit['structure']['images'],
             '正文段落': audit['text']['paragraphs'],
             '配色': audit['colors']['colors'],

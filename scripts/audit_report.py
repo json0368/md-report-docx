@@ -44,12 +44,30 @@ def body_text(document):
     return texts
 
 
+M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
+
+
 def code_tables(document):
     return [
         table for table in document.tables
         if len(table.rows) == 1 and len(table.columns) == 1
         and any(p.style.name == 'Report Code' for p in table.cell(0, 0).paragraphs)
     ]
+
+
+def math_tables(document):
+    """识别带编号独立公式的三列无框布局表。"""
+    tag = f'{{{M_NS}}}oMathPara'
+    return [
+        table for table in document.tables
+        if len(table.rows) == 1 and len(table.columns) == 3
+        and table._tbl.find(f'.//{tag}') is not None
+    ]
+
+
+def count_omath(document):
+    tag = f'{{{M_NS}}}oMath'
+    return sum(1 for _ in document.element.body.iter(tag))
 
 
 def grid_width_cm(table):
@@ -69,7 +87,9 @@ def grid_width_cm(table):
 def check_structure(document, config):
     errors, warnings = [], []
     frames = code_tables(document)
-    data_tables = [t for t in document.tables if t not in frames]
+    eq_tables = math_tables(document)
+    special = {t._tbl for t in frames} | {t._tbl for t in eq_tables}
+    data_tables = [t for t in document.tables if t._tbl not in special]
     target = rs.content_width_cm(config)
 
     for index, table in enumerate(data_tables, 1):
@@ -78,6 +98,11 @@ def check_structure(document, config):
             warnings.append(f'第 {index} 张数据表没有 tblGrid，无法核对列宽。')
         elif abs(width - target) > 0.05:
             errors.append(f'第 {index} 张数据表列宽合计 {width:.2f}cm，应为 {target:.2f}cm。')
+
+    for index, table in enumerate(eq_tables, 1):
+        width = grid_width_cm(table)
+        if width is not None and abs(width - target) > 0.05:
+            errors.append(f'第 {index} 个带编号公式布局表宽度 {width:.2f}cm，应为 {target:.2f}cm。')
 
     for index, shape in enumerate(document.inline_shapes, 1):
         width = shape.width / EMU_PER_CM
@@ -89,6 +114,7 @@ def check_structure(document, config):
         'warnings': warnings,
         'dataTables': len(data_tables),
         'codeTables': len(frames),
+        'mathBlocks': count_omath(document),
         'images': len(document.inline_shapes),
     }
 
@@ -171,7 +197,25 @@ def check_pdf_overflow(pdf_path):
     return {'errors': errors, 'pages': pages}
 
 
-def audit(document, before_text, markdown_path, config, pdf_path=None):
+def check_citations(builder):
+    """核对正文引用编号与参考文献条目是否匹配（仅告警，不阻断草稿转换）。"""
+    warnings = []
+    if builder is None:
+        return {'errors': [], 'warnings': warnings}
+    cited = getattr(builder, 'cited_numbers', set())
+    refs = getattr(builder, 'reference_numbers', set())
+    if not cited and not refs:
+        return {'errors': [], 'warnings': warnings}
+    missing = sorted(cited - refs)
+    unused = sorted(refs - cited)
+    if missing:
+        warnings.append(f'正文引用了参考文献中未出现的编号：{missing}')
+    if unused:
+        warnings.append(f'以下参考文献条目在正文中未被引用：{unused}')
+    return {'errors': [], 'warnings': warnings, 'cited': len(cited), 'refs': len(refs)}
+
+
+def audit(document, before_text, markdown_path, config, pdf_path=None, builder=None):
     """跑完全部检查，返回报告字典。"""
     after_text = body_text(document)
     report = {
@@ -179,6 +223,7 @@ def audit(document, before_text, markdown_path, config, pdf_path=None):
         'colors': check_colors(document, config),
         'code': check_code_blocks(document, markdown_path, config),
         'text': check_text_preserved(before_text, after_text),
+        'citations': check_citations(builder),
     }
     if pdf_path:
         report['pdf'] = check_pdf_overflow(pdf_path)
