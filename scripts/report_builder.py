@@ -36,11 +36,14 @@ INLINE_PATTERN = re.compile(
     r'|\*\*[^*]+\*\*'
     r'|~~[^~]+~~'
     r'|(?<![\\`])\[[1-9]\d*(?:\s*[,，\-–—]\s*[1-9]\d*)*\](?!\()'
+    r'|(?<![企试意地代发列外\\`])(?:图|表)\s*\d+(?:[.\-]\d+)?(?!\d)'
     r'|\*[^*\n]+\*'
     r'|(?<![\w`])_[^_\n]+_(?![\w`]))'
 )
 
 CITATION_PATTERN = re.compile(r'^\[[1-9]\d*(?:\s*[,，\-–—]\s*[1-9]\d*)*\]$')
+CAPTION_NUM_PATTERN = re.compile(r'^(图|表)\s*(\d+(?:[.\-]\d+)?)')
+FIG_TAB_MENTION_PATTERN = re.compile(r'^(图|表)\s*(\d+(?:[.\-]\d+)?)$')
 INLINE_MATH_PATTERN = re.compile(r'^\$(.+)\$$')
 SINGLE_LINE_MATH_PATTERN = re.compile(
     r'^\$\$(.+?)\$\$(?:\s*[\(（]([^()（）]+)[\)）])?\s*$'
@@ -88,6 +91,13 @@ def expand_citation_numbers(citation_text):
     return numbers
 
 
+def make_bookmark_name(kind, num_str):
+    """生成合法的 Word 书签名（仅 ASCII 字母、数字、下划线，且区分 3-1 与 3.1）。"""
+    safe = str(num_str).strip().replace('-', '_').replace('.', 'd')
+    prefix = {'ref': 'ref', 'figure': 'fig', 'table': 'tab'}[kind]
+    return f'{prefix}_{safe}'[:40]
+
+
 def split_row(line):
     """拆一行表格，处理转义的竖线。"""
     text = line.strip()
@@ -121,6 +131,11 @@ class ReportBuilder:
         self.reference_numbers = set()
         self.math_count = 0
         self.has_cover_section = False
+        self._next_bookmark_id = 1
+        self.placed_bookmarks = set()
+        self.available_refs = set()
+        self.available_figures = {}
+        self.available_tables = {}
 
         self.document = Document()
         self.section = rs.apply_page(self.document, config)
@@ -186,26 +201,130 @@ class ReportBuilder:
             self.warnings.append(f'行内公式转换失败，已回退原文：{expr!r}（{error}）')
             self.add_run(paragraph, f'${expr}$', size=size)
 
+    def add_bookmark(self, paragraph, name):
+        """在段落起止位置插入 Word 内部书签，重复书签名自动跳过。"""
+        if not name or name in self.placed_bookmarks:
+            return
+        self.placed_bookmarks.add(name)
+        bm_id = str(self._next_bookmark_id)
+        self._next_bookmark_id += 1
+        start = OxmlElement('w:bookmarkStart')
+        start.set(qn('w:id'), bm_id)
+        start.set(qn('w:name'), name)
+        end = OxmlElement('w:bookmarkEnd')
+        end.set(qn('w:id'), bm_id)
+        p_el = paragraph._p
+        ppr = p_el.find(qn('w:pPr'))
+        if ppr is not None:
+            ppr.addnext(start)
+        else:
+            p_el.insert(0, start)
+        p_el.append(end)
+
+    def _build_link_rpr(self, bold=False, size=None, superscript=False, no_underline=True):
+        """构造符合 OOXML 顺序的超链接 rPr（纯黑、无下划线，不触发默认蓝字）。"""
+        fonts = self.config['fonts']
+        rpr = OxmlElement('w:rPr')
+        rfonts = OxmlElement('w:rFonts')
+        for attr in ('ascii', 'hAnsi', 'cs'):
+            rfonts.set(qn('w:' + attr), fonts['latin'])
+        rfonts.set(qn('w:eastAsia'), fonts['cjk_bold'] if bold else fonts['cjk'])
+        rpr.append(rfonts)
+        if bold:
+            rpr.append(OxmlElement('w:b'))
+        color = OxmlElement('w:color')
+        color.set(qn('w:val'), '000000')
+        rpr.append(color)
+        if size:
+            half_pt = str(int(round(float(size) * 2)))
+            for tag in ('w:sz', 'w:szCs'):
+                sz = OxmlElement(tag)
+                sz.set(qn('w:val'), half_pt)
+                rpr.append(sz)
+        if no_underline:
+            u = OxmlElement('w:u')
+            u.set(qn('w:val'), 'none')
+            rpr.append(u)
+        if superscript:
+            va = OxmlElement('w:vertAlign')
+            va.set(qn('w:val'), 'superscript')
+            rpr.append(va)
+        lang = OxmlElement('w:lang')
+        lang.set(qn('w:val'), 'en-US')
+        lang.set(qn('w:eastAsia'), 'zh-CN')
+        rpr.append(lang)
+        return rpr
+
     def add_hyperlink(self, paragraph, label, target, bold=False, size=None):
         hyperlink = OxmlElement('w:hyperlink')
         hyperlink.set(qn('r:id'), paragraph.part.relate_to(target, RT.HYPERLINK, is_external=True))
         element = OxmlElement('w:r')
-        rpr = OxmlElement('w:rPr')
-        rs.set_run_fonts(rpr, self.config, bold)
-        if bold:
-            rpr.append(OxmlElement('w:b'))
-        if size:
-            width = OxmlElement('w:sz')
-            width.set(qn('w:val'), str(int(size * 2)))
-            rpr.append(width)
-        element.append(rpr)
+        element.append(self._build_link_rpr(bold=bold, size=size, no_underline=False))
         text = OxmlElement('w:t')
+        text.set(qn('xml:space'), 'preserve')
         text.text = label
         element.append(text)
         hyperlink.append(element)
         paragraph._p.append(hyperlink)
 
-    def add_inline(self, paragraph, text, bold=False, size=None, allow_citations=True):
+    def add_internal_hyperlink(self, paragraph, label, anchor, bold=False, size=None,
+                               superscript=False):
+        """插入指向文档内部书签的纯黑无下划线超链接。"""
+        hyperlink = OxmlElement('w:hyperlink')
+        hyperlink.set(qn('w:anchor'), anchor)
+        hyperlink.set(qn('w:history'), '1')
+        element = OxmlElement('w:r')
+        element.append(
+            self._build_link_rpr(bold=bold, size=size, superscript=superscript, no_underline=True)
+        )
+        text = OxmlElement('w:t')
+        text.set(qn('xml:space'), 'preserve')
+        text.text = label
+        element.append(text)
+        hyperlink.append(element)
+        paragraph._p.append(hyperlink)
+
+    def add_citation(self, paragraph, citation_text, bold=False, size=None):
+        """渲染正文文献引用（支持上标与点击跳转到对应参考文献条目）。"""
+        self.cited_numbers.update(expand_citation_numbers(citation_text))
+        use_sup = self.config.get('references', {}).get('superscript_citations', True)
+        link_enabled = self.config.get('cross_references', {}).get('citations', True)
+        if not link_enabled or not self.available_refs:
+            self.add_run(paragraph, citation_text, bold=bold, size=size, superscript=use_sup)
+            return
+
+        # 单个编号如 [1]：整块做成跳转链接，点击面积更友好
+        single = re.fullmatch(r'\[(\d+)\]', citation_text)
+        if single:
+            num = int(single.group(1))
+            if num in self.available_refs:
+                self.add_internal_hyperlink(
+                    paragraph, citation_text, make_bookmark_name('ref', num),
+                    bold=bold, size=size, superscript=use_sup,
+                )
+            else:
+                self.add_run(paragraph, citation_text, bold=bold, size=size, superscript=use_sup)
+            return
+
+        # 多个或区间引用如 [2,3]、[1-3]：每个存在的编号各自跳到对应参考文献
+        for piece in re.split(r'(\d+)', citation_text):
+            if not piece:
+                continue
+            if piece.isdigit() and int(piece) in self.available_refs:
+                self.add_internal_hyperlink(
+                    paragraph, piece, make_bookmark_name('ref', int(piece)),
+                    bold=bold, size=size, superscript=use_sup,
+                )
+            else:
+                self.add_run(paragraph, piece, bold=bold, size=size, superscript=use_sup)
+
+    def add_inline(self, paragraph, text, bold=False, size=None,
+                   allow_citations=True, allow_cross_refs=True):
+        link_fig_tab = (
+            allow_cross_refs
+            and self.config.get('cross_references', {}).get('figures_and_tables', True)
+            and (self.available_figures or self.available_tables)
+        )
         for part in INLINE_PATTERN.split(text or ''):
             if not part:
                 continue
@@ -224,10 +343,18 @@ class ReportBuilder:
                 continue
 
             if allow_citations and CITATION_PATTERN.fullmatch(part):
-                self.cited_numbers.update(expand_citation_numbers(part))
-                use_sup = self.config.get('references', {}).get('superscript_citations', True)
-                self.add_run(paragraph, part, bold=bold, size=size, superscript=use_sup)
+                self.add_citation(paragraph, part, bold=bold, size=size)
                 continue
+
+            if link_fig_tab:
+                mention = FIG_TAB_MENTION_PATTERN.fullmatch(part)
+                if mention:
+                    kind_ch, num_str = mention.group(1), mention.group(2)
+                    lookup = self.available_figures if kind_ch == '图' else self.available_tables
+                    anchor = lookup.get(num_str)
+                    if anchor:
+                        self.add_internal_hyperlink(paragraph, part, anchor, bold=bold, size=size)
+                        continue
 
             is_bold, is_italic, is_strike = bold, False, False
             if part.startswith('***') and part.endswith('***') and len(part) > 6:
@@ -443,7 +570,7 @@ class ReportBuilder:
             break_here = True
         if break_here:
             paragraph.paragraph_format.page_break_before = True
-        self.add_inline(paragraph, text, True)
+        self.add_inline(paragraph, text, True, allow_citations=False, allow_cross_refs=False)
 
     def add_code_block(self, lines, index):
         # 围栏可以带缩进：写在有序/无序列表项里的代码块，围栏和内容一起缩进若干个空格。
@@ -703,12 +830,12 @@ class ReportBuilder:
                 return option
         return None
 
-    def add_image(self, raw, has_caption):
+    def add_image(self, raw, has_caption, caption_text=None):
         path = self.resolve_image(raw)
         if path is None:
             self.warnings.append(f'找不到图片：{raw}')
             paragraph = self.document.add_paragraph()
-            self.add_inline(paragraph, f'[缺失图片：{raw}]')
+            self.add_inline(paragraph, f'[缺失图片：{raw}]', allow_cross_refs=False)
             return
         with Image.open(path) as image:
             ratio = image.height / image.width
@@ -720,20 +847,34 @@ class ReportBuilder:
         paragraph.paragraph_format.keep_with_next = bool(has_caption)
         paragraph.paragraph_format.line_spacing = 1
         paragraph.add_run().add_picture(str(path), width=Cm(width))
+        # 图题注在图片下方，把书签挂在图片段落上，点击「图 X」会直接定位到图片顶部。
+        if has_caption and caption_text:
+            cap_match = CAPTION_NUM_PATTERN.match(caption_text.strip())
+            if cap_match and cap_match.group(1) == '图':
+                self.add_bookmark(paragraph, make_bookmark_name('figure', cap_match.group(2)))
 
-    def add_caption(self, text, keep_with_next=False, bold=False):
+    def add_caption(self, text, keep_with_next=False, bold=False, kind=None):
         # 表题注写在表格上面，要跟着下面的表格走，否则容易被留在上一页页脚处。
         paragraph = self.document.add_paragraph(style='Caption')
         paragraph.paragraph_format.keep_with_next = bool(keep_with_next)
-        self.add_inline(paragraph, text, bold=bold, size=self.config['sizes']['caption'])
+        self.add_inline(
+            paragraph, text, bold=bold, size=self.config['sizes']['caption'],
+            allow_citations=False, allow_cross_refs=False,
+        )
+        cap_match = CAPTION_NUM_PATTERN.match(text.strip())
+        if cap_match and kind in ('figure', 'table'):
+            self.add_bookmark(paragraph, make_bookmark_name(kind, cap_match.group(2)))
 
     def add_reference(self, text):
         paragraph = self.document.add_paragraph(style='Report Reference')
         ref_match = re.match(r'^\[(\d+)\]', text)
         if ref_match:
-            self.reference_numbers.add(int(ref_match.group(1)))
+            num = int(ref_match.group(1))
+            self.reference_numbers.add(num)
+            self.add_bookmark(paragraph, make_bookmark_name('ref', num))
         self.add_inline(
-            paragraph, text, size=self.config['sizes']['reference'], allow_citations=False,
+            paragraph, text, size=self.config['sizes']['reference'],
+            allow_citations=False, allow_cross_refs=False,
         )
 
     def add_numbered(self, text):
@@ -793,10 +934,75 @@ class ReportBuilder:
         borders.append(border)
 
     # ------------------------------------------------------------------
-    # 主循环
+    # 预扫描交叉引用目标 & 主循环
     # ------------------------------------------------------------------
 
+    def prescan_targets(self, lines):
+        """预扫描全文中真实存在的参考文献和图/表题注，确保只为存在的目标生成内部链接。"""
+        self.available_refs.clear()
+        self.available_figures.clear()
+        self.available_tables.clear()
+
+        captions = self.config['captions']
+        index = 0
+        prev_was_image = False
+        while index < len(lines):
+            stripped = lines[index].strip()
+            if not stripped:
+                index += 1
+                continue
+            if stripped.startswith('```'):
+                prev_was_image = False
+                index += 1
+                while index < len(lines) and not lines[index].strip().startswith('```'):
+                    index += 1
+                index += 1
+                continue
+            if stripped.startswith('$$'):
+                prev_was_image = False
+                if SINGLE_LINE_MATH_PATTERN.match(stripped):
+                    index += 1
+                else:
+                    index += 1
+                    while index < len(lines):
+                        cur = lines[index].strip()
+                        index += 1
+                        if CLOSING_MATH_PATTERN.match(cur) or cur.endswith('$$'):
+                            break
+                continue
+            img_match = IMAGE_PATTERN.match(stripped)
+            if img_match:
+                prev_was_image = self.resolve_image(img_match.group(2)) is not None
+                index += 1
+                continue
+            if self.reference_pattern.match(stripped):
+                ref_match = re.match(r'^\[(\d+)\]', stripped)
+                if ref_match:
+                    self.available_refs.add(int(ref_match.group(1)))
+                prev_was_image = False
+                index += 1
+                continue
+
+            # 题注识别（与 build 主循环保持完全相同的贴近图/表条件）
+            if (any(p.match(stripped) for p in self.figure_captions)
+                    and (prev_was_image or not captions['require_preceding_image'])):
+                cap = CAPTION_NUM_PATTERN.match(stripped)
+                if cap and cap.group(1) == '图':
+                    self.available_figures.setdefault(
+                        cap.group(2), make_bookmark_name('figure', cap.group(2)),
+                    )
+            elif (any(p.match(stripped) for p in self.table_captions)
+                  and (self.next_starts_table(lines, index) or not captions['require_following_table'])):
+                cap = CAPTION_NUM_PATTERN.match(stripped)
+                if cap and cap.group(1) == '表':
+                    self.available_tables.setdefault(
+                        cap.group(2), make_bookmark_name('table', cap.group(2)),
+                    )
+            prev_was_image = False
+            index += 1
+
     def build(self, lines):
+        self.prescan_targets(lines)
         config = self.config
         index = 0
         first_body = True
@@ -837,10 +1043,11 @@ class ReportBuilder:
                 following = index + 1
                 while following < len(lines) and not lines[following].strip():
                     following += 1
-                has_caption = (following < len(lines)
-                               and any(p.match(lines[following].strip())
-                                       for p in self.figure_captions))
-                self.add_image(image.group(2), has_caption)
+                caption_text = lines[following].strip() if following < len(lines) else ''
+                has_caption = bool(caption_text and any(
+                    p.match(caption_text) for p in self.figure_captions
+                ))
+                self.add_image(image.group(2), has_caption, caption_text if has_caption else None)
                 index += 1
                 continue
             if RULE_PATTERN.match(stripped):
@@ -876,7 +1083,9 @@ class ReportBuilder:
                     kind == 'table'
                     and self.config['captions'].get('table_bold', True)
                 )
-                self.add_caption(stripped, keep_with_next=(kind == 'table'), bold=table_bold)
+                self.add_caption(
+                    stripped, keep_with_next=(kind == 'table'), bold=table_bold, kind=kind,
+                )
                 index += 1
                 continue
             buffer.append(stripped)

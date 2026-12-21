@@ -215,6 +215,27 @@ def check_citations(builder):
     return {'errors': [], 'warnings': warnings, 'cited': len(cited), 'refs': len(refs)}
 
 
+def check_cross_references(document):
+    """核对所有内部锚点超链接都指向文档里真实存在的书签，防止断链。"""
+    bookmarks = {
+        node.get(qn('w:name'))
+        for node in document.element.body.iter(qn('w:bookmarkStart'))
+        if node.get(qn('w:name'))
+    }
+    anchors = [
+        node.get(qn('w:anchor'))
+        for node in document.element.body.iter(qn('w:hyperlink'))
+        if node.get(qn('w:anchor'))
+    ]
+    # 忽略 Word 自动目录域可能生成的 _Toc 锚点
+    custom_anchors = [a for a in anchors if not a.startswith('_Toc')]
+    broken = sorted({a for a in custom_anchors if a not in bookmarks})
+    errors = []
+    if broken:
+        errors.append(f'发现指向不存在书签的内部超链接：{broken}')
+    return {'errors': errors, 'bookmarks': len(bookmarks), 'links': len(custom_anchors)}
+
+
 def audit(document, before_text, markdown_path, config, pdf_path=None, builder=None):
     """跑完全部检查，返回报告字典。"""
     after_text = body_text(document)
@@ -224,6 +245,7 @@ def audit(document, before_text, markdown_path, config, pdf_path=None, builder=N
         'code': check_code_blocks(document, markdown_path, config),
         'text': check_text_preserved(before_text, after_text),
         'citations': check_citations(builder),
+        'crossRefs': check_cross_references(document),
     }
     if pdf_path:
         report['pdf'] = check_pdf_overflow(pdf_path)

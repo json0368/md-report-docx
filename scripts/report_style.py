@@ -119,6 +119,11 @@ DEFAULTS = {
         # True 表示把正文里的 [1]、[1,8,9]、[1-3] 自动设为上标。
         'superscript_citations': True,
     },
+    'cross_references': {
+        # True 时为正文里的文献引用和图表编号添加文档内书签跳转（纯黑无下划线）。
+        'citations': True,
+        'figures_and_tables': True,
+    },
     'math': {
         'enabled': True,
         'font': 'Cambria Math',

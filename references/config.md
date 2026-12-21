@@ -185,6 +185,15 @@ width_mode = "rules"
 | `space_after` | `3.0` | 条目段后距（磅） |
 | `superscript_citations` | `true` | 正文里的 `[1]`、`[1,8,9]`、`[1-3]` 自动设为上标 |
 
+## cross_references — 文内交叉引用跳转
+
+为正文里的文献引用和图表编号自动挂载 Word 内部书签跳转（`w:bookmarkStart` + `w:hyperlink w:anchor`），保持纯黑无下划线外观，在 Word 里 `Ctrl+点击` 或导出 PDF 后直接点击即可跳转。只会为文档中**确实存在**的参考文献和图/表题注生成跳转。
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `citations` | `true` | 正文引用 `[1]`、`[2,3]`、`[1-3]` 跳转到对应参考文献条目 |
+| `figures_and_tables` | `true` | 正文里的 `图 3-1`、`表 1` 等跳转到对应图片顶部或表题注 |
+
 ## math — 数学公式
 
 | 键 | 默认值 | 说明 |
