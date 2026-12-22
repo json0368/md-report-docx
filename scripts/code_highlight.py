@@ -172,9 +172,11 @@ def lex_lines(code, language, config):
         lexer = get_lexer_by_name(name, stripnl=False, ensurenl=False)
     except ClassNotFound:
         return _plain_lines(source), True
+    # 部分词法器（如 BashLexer）的单行注释正则依赖行尾 \n，补一个临时换行避免末行注释漏色。
+    lex_input = source + '\n' if source else ''
     lines = [[]]
     pieces = []
-    for token_type, value in lex(source, lexer):
+    for token_type, value in lex(lex_input, lexer):
         if not value:
             continue
         pieces.append(value)
@@ -185,8 +187,10 @@ def lex_lines(code, language, config):
             if part:
                 lines[-1].append((part, kind, bold))
     # 少数词法器（例如 console）会吞掉内容，宁可不着色也不能丢字。
-    if ''.join(pieces) != source:
+    if ''.join(pieces) != lex_input:
         return _plain_lines(source), True
+    if source and lines and not lines[-1]:
+        lines.pop()
     return lines, False
 
 
